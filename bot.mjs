@@ -41,17 +41,39 @@ function runtime(key) {
 }
 
 // ---- helpers ----
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Telegram 429 carries "retry after N"; wait it out instead of dropping the chunk
+const retryAfter = (e) => {
+  const m = String(e?.message ?? e).match(/429[^\d]*retry after (\d+)/i);
+  return m ? Math.min(Math.max(Number(m[1]) + 1, 1), 60) : 0;
+};
 // Messages are Markdown: converted to Telegram HTML; if Telegram rejects the markup, the chunk is sent as plain text
 async function send(text, key = MAIN) {
   text = String(text ?? "").trim();
   if (!text) return;
   const where = threadOf(key);
-  for (const chunk of splitMarkdown(text, 3000)) {
-    await bot.api
-      .sendMessage(CHAT_ID, mdToTgHtml(chunk), { parse_mode: "HTML", link_preview_options: { is_disabled: true }, ...where })
-      .catch(() => bot.api.sendMessage(CHAT_ID, chunk.slice(0, 4000), where))
-      .catch((e) => console.error("send:", e.message));
-  }
+  const sendChunk = async (chunk) => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await bot.api.sendMessage(CHAT_ID, mdToTgHtml(chunk), { parse_mode: "HTML", link_preview_options: { is_disabled: true }, ...where });
+        return;
+      } catch (e) {
+        const wait = retryAfter(e);
+        if (wait) { await sleep(wait * 1000); continue; }
+        try {
+          await bot.api.sendMessage(CHAT_ID, chunk.slice(0, 4000), where);
+          return;
+        } catch (e2) {
+          const wait2 = retryAfter(e2);
+          if (wait2) { await sleep(wait2 * 1000); continue; }
+          console.error("send:", e2.message);
+          return;
+        }
+      }
+    }
+    console.error("send: gave up after rate-limit retries");
+  };
+  for (const chunk of splitMarkdown(text, 3000)) await sendChunk(chunk);
 }
 const action = (key, a = "typing") => bot.api.sendChatAction(CHAT_ID, a, threadOf(key)).catch(() => {});
 
